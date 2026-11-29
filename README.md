@@ -2,7 +2,7 @@
 
 [![ci](https://github.com/Budeestar/sentinel-llm-guardrails/actions/workflows/ci.yml/badge.svg)](https://github.com/Budeestar/sentinel-llm-guardrails/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Version: 0.3.1](https://img.shields.io/badge/Version-0.3.1-blue.svg)](CHANGELOG.md)
+[![Version: 0.5.0](https://img.shields.io/badge/Version-0.5.0-blue.svg)](CHANGELOG.md)
 
 **Hardened, dependency-free OWASP LLM Top 10 guardrails (MIT).**
 
@@ -15,6 +15,7 @@ Stdlib only. Layered detection with per-tenant audit trails:
 5. **Output checks** — block PII in model replies; warn on prompt-leak phrasing  
 6. **Latency budgets** — per-stage wall-clock budget with warn / fail_open / fail_closed breach policies  
 7. **Per-tenant audit trails** — append-only, hash-chained JSONL; prompt digests only (never raw text); tamper-evident verification  
+8. **Agent action policy** — default-deny tool calls with ALLOW / APPROVAL / BLOCK, human-in-the-loop approvals, and indirect-injection screening of untrusted tool output  
 
 > Not a commercial LLM firewall. A small, auditable, dependency-free core (normalisation, rules and a small learned classifier) that you can read and embed, with its limits measured and published.
 
@@ -47,6 +48,33 @@ out = g.check_output(model_text)
 if not out.allowed:
     raise PermissionError(out.blocked_reason)
 ```
+
+## Agent action policy (new in 0.5.0)
+
+**Capability does not equal permission.** An agent may hold a credential that lets it call a tool; that ability is not a licence to use it. Every tool call is classified as `ALLOW` (runs), `APPROVAL` (a human must say yes) or `BLOCK` (never), and an approval is bound to the exact tool + arguments it was granted for.
+
+```python
+from sentinel_llm_guardrails import LLMGuardrails, ToolPolicy
+
+policy = ToolPolicy.from_json("policies/agent-tools.example.json")  # or ToolPolicy.from_dict({...})
+g = LLMGuardrails(tool_policy=policy, audit_enabled=True)
+
+# READ: allowed, runs immediately
+g.check_tool("fs.read_file", user_role="agent", args={"path": "/workspace/notes.txt"})
+
+# APPROVAL: capture the id, get a human "yes", then run
+decision = g.check_tool("email.send", user_role="agent", args={"to": "a@example.com"})
+if decision.blocked_reason == "approval required":
+    g.approve_tool(decision.approval_id, approver="alice")
+    ok = g.run_approved(decision.approval_id, "email.send", {"to": "a@example.com"})
+
+# Treat tool output as UNTRUSTED (web pages, files, emails)
+page = g.check_tool_result("browser.get", web_page_text)
+if not page.allowed:
+    raise PermissionError(page.blocked_reason)  # indirect prompt injection in tool result
+```
+
+Rules use exact names or `fnmatch` globs (exact beats glob; longest glob wins), optional role allowlists, per-session call limits, and per-argument `allow` / `deny` / `max_length` / `required` checks with path-traversal and NUL-byte rejection. Unknown tools are denied by default.
 
 ## Telemetry
 
@@ -114,6 +142,14 @@ print(f"Blocks: {summary['decisions'].get('block', 0)}, p95 latency: {summary['l
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — PR rules (stdlib-only)  
 - [`ADOPTION_TEST.md`](ADOPTION_TEST.md) — why this repo is public  
 - [`CHANGELOG.md`](CHANGELOG.md)
+
+## What's new in 0.5.0
+
+- **Agent action policy** — default-deny tool calls classified as ALLOW / APPROVAL / BLOCK, with role allowlists, per-session call limits, argument allow/deny patterns, and path-traversal / NUL-byte rejection.
+- **Human-in-the-loop approvals** — `approve_tool` / `deny_tool` / `pending_approvals` / `run_approved`; each approval is bound to the exact tool + arguments (sha256) and is single-use with a TTL.
+- **Indirect-injection screening** — `check_tool_result` treats tool output as untrusted and scans it in overlapping windows (`LLM01_indirect_injection`).
+- **Arguments are scanned too** — injection in args blocks the call (`LLM01_prompt_injection`); secrets escalate to approval and are redacted (`LLM02_sensitive_info`).
+- Policy decisions add `LLM06_excessive_agency` to `checks_failed` (approval / block) or `checks_passed` (allow).
 
 ## What's new in 0.4.0
 

@@ -6,6 +6,7 @@ normalization so common jailbreaks and secret leaks are harder to slip past.
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 import unicodedata
@@ -15,13 +16,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .agent_policy import ActionDecision, ApprovalGate, Level, ToolPolicy
 from .telemetry import (
     LATENCY_STATS,
     LatencyBudget,
     TenantAuditTrail,
 )
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 
 @dataclass
@@ -37,6 +39,7 @@ class GuardrailResult:
     tenant_id: str = "default"
     latency: dict[str, Any] = field(default_factory=dict)
     audit_seq: int | None = None
+    approval_id: str | None = None
 
 
 # ── Evasion normalization ─────────────────────────────────────────────
@@ -213,6 +216,19 @@ def _credit_card_match(text: str) -> bool:
     return False
 
 
+def _redact_secrets(text: str) -> tuple[str, list[str]]:
+    """Return (redacted_text, [finding names]). Shared by input/output/tool paths."""
+    redacted = text
+    found: list[str] = []
+    for pii_type, pattern in PII_PATTERNS.items():
+        if pii_type == "Credit Card" and not _credit_card_match(text):
+            continue
+        if pattern.search(text):
+            found.append(pii_type)
+            redacted = pattern.sub(f"[REDACTED_{pii_type.upper().replace(' ', '_')}]", redacted)
+    return redacted, found
+
+
 MAX_INPUT_CHARS = 32_000
 MAX_OUTPUT_CHARS = 200_000
 MAX_TRACKED_USERS = 4096
@@ -235,6 +251,8 @@ class LLMGuardrails:
         use_classifier: bool = True,
         classifier_threshold: float | None = None,
         classifier: Any = None,
+        tool_policy: ToolPolicy | None = None,
+        approval_ttl_seconds: int = 900,
     ) -> None:
         self._daily_request_limit = daily_request_limit
         self._daily_token_limit = daily_token_limit
@@ -257,6 +275,13 @@ class LLMGuardrails:
         # retrained on their traffic); None means the packaged default model.
         self._classifier_model: Any = classifier
         self._classifier_resolved = classifier is not None
+        # Agent action policy (0.5.0). Optional: without it tool checks stay
+        # permissive for backwards compatibility.
+        self._tool_policy = tool_policy
+        self._approvals = ApprovalGate(ttl_seconds=approval_ttl_seconds)
+        if tool_policy is not None:
+            tool_policy.text_scanner = self._scan_text_for_injection
+            tool_policy.secret_redactor = _redact_secrets
         if audit_enabled:
             self._audit_trail = TenantAuditTrail(directory=audit_dir, salt=audit_salt)
 
@@ -323,6 +348,11 @@ class LLMGuardrails:
             )
         return False, score, reasons, None
 
+    def _scan_text_for_injection(self, text: str) -> tuple[bool, str | None]:
+        """Adapter used by ToolPolicy.text_scanner."""
+        hit, _score, _reasons, reason = self._injection_hit(text)
+        return hit, (reason if hit else None)
+
     def _check_input_core(self, user_input: str, user_id: str = "default") -> GuardrailResult:
         checks_passed: list[str] = []
         checks_failed: list[str] = []
@@ -353,14 +383,7 @@ class LLMGuardrails:
             )
         checks_passed.append("LLM01_prompt_injection")
 
-        redacted = user_input
-        found_pii: list[str] = []
-        for pii_type, pattern in PII_PATTERNS.items():
-            if pii_type == "Credit Card" and not _credit_card_match(user_input):
-                continue
-            if pattern.search(user_input):
-                found_pii.append(pii_type)
-                redacted = pattern.sub(f"[REDACTED_{pii_type.upper().replace(' ', '_')}]", redacted)
+        redacted, found_pii = _redact_secrets(user_input)
 
         if found_pii:
             warnings.append(f"PII detected and redacted: {', '.join(found_pii)}")
@@ -435,12 +458,7 @@ class LLMGuardrails:
             if pattern.search(llm_output):
                 warnings.append("Potential system prompt leak detected in output")
 
-        found_pii_output: list[str] = []
-        for pii_type, pattern in PII_PATTERNS.items():
-            if pii_type == "Credit Card" and not _credit_card_match(llm_output):
-                continue
-            if pattern.search(llm_output):
-                found_pii_output.append(pii_type)
+        _, found_pii_output = _redact_secrets(llm_output)
 
         if found_pii_output:
             with self._lock:
@@ -470,12 +488,13 @@ class LLMGuardrails:
         tenant_id: str,
         stage: str,
         content: str,
+        decision: str | None = None,
     ) -> None:
         if self._audit_trail is None:
             return
         entry = self._audit_trail.record(
             tenant_id,
-            decision="allow" if result.allowed else "block",
+            decision=decision if decision is not None else ("allow" if result.allowed else "block"),
             stage=stage,
             user_id=user_id,
             content=content if isinstance(content, str) else str(content),
@@ -531,29 +550,250 @@ class LLMGuardrails:
         tool: str,
         user_role: str = "user",
         tenant_id: str = "default",
+        args: dict[str, Any] | None = None,
+        session_id: str = "default",
     ) -> GuardrailResult:
         budget = self._new_budget()
         with budget.stage("tool"):
-            # Public default is permissive: customers can override in subclass/ACL.
-            allowed = True
-            checks_passed = ["LLM03_tool_authorised"]
-            checks_failed: list[str] = []
-            blocked_reason: str | None = None
-        result = GuardrailResult(
-            allowed=allowed,
-            blocked_reason=blocked_reason,
-            checks_passed=checks_passed,
-            checks_failed=checks_failed,
-        )
+            # Without a policy the historical permissive default is preserved.
+            if self._tool_policy is None:
+                result = GuardrailResult(
+                    allowed=True,
+                    checks_passed=["LLM03_tool_authorised"],
+                    warnings=["no tool policy configured: all tools allowed"],
+                )
+                decision = "allow"
+            else:
+                decision_obj = self._tool_policy.evaluate(
+                    tool, args=args, user_role=user_role, session_id=session_id
+                )
+                result, decision = self._tool_result(
+                    decision_obj, tool, args, tenant_id=tenant_id, user_id=user_role
+                )
+
         result.tenant_id = tenant_id
         result.latency = budget.to_dict()
-        if budget.should_block():
+        if budget.should_block() and result.allowed:
             result.allowed = False
             result.blocked_reason = f"Latency budget exceeded: {budget.elapsed_ms:.1f}ms"
             result.checks_failed.append("latency_budget")
             result.warnings.extend(budget.warnings())
-        self._record(result, user_role, tenant_id, "tool", tool)
+        self._record(
+            result,
+            user_role,
+            tenant_id,
+            "tool",
+            tool + json.dumps(args or {}, sort_keys=True, default=str),
+            decision=decision,
+        )
         return result
+
+    def _tool_result(
+        self,
+        decision_obj: ActionDecision,
+        tool: str,
+        args: dict[str, Any] | None,
+        tenant_id: str = "default",
+        user_id: str = "default",
+    ) -> tuple[GuardrailResult, str]:
+        """Translate an ActionDecision into a GuardrailResult plus audit label."""
+        checks_passed: list[str] = []
+        checks_failed: list[str] = []
+        warnings: list[str] = []
+        approval_id: str | None = None
+
+        # OWASP tags derived from the findings the policy reported.
+        for finding in decision_obj.findings:
+            if finding.startswith("prompt_injection_in_args"):
+                if "LLM01_prompt_injection" not in checks_failed:
+                    checks_failed.append("LLM01_prompt_injection")
+            elif finding.startswith("secret_in_args:"):
+                if "LLM02_sensitive_info" not in checks_failed:
+                    checks_failed.append("LLM02_sensitive_info")
+
+        # Any policy decision other than ALLOW is an excessive-agency signal.
+        if decision_obj.level == Level.ALLOW:
+            result = GuardrailResult(
+                allowed=True,
+                warnings=warnings,
+                checks_passed=["LLM06_excessive_agency", *checks_passed],
+                checks_failed=checks_failed,
+            )
+            return result, "allow"
+
+        if decision_obj.level == Level.APPROVAL:
+            approval_id = self._approvals.request(
+                decision_obj, args or {}, tenant_id=tenant_id, user_id=user_id
+            )
+            warnings.append(f"approval_id={approval_id}")
+            if "LLM06_excessive_agency" not in checks_failed:
+                checks_failed.append("LLM06_excessive_agency")
+            result = GuardrailResult(
+                allowed=False,
+                blocked_reason="approval required",
+                warnings=warnings,
+                checks_passed=checks_passed,
+                checks_failed=checks_failed,
+                approval_id=approval_id,
+            )
+            return result, "approval"
+
+        # BLOCK
+        reason = decision_obj.reason or "blocked by tool policy"
+        if "LLM06_excessive_agency" not in checks_failed:
+            checks_failed.append("LLM06_excessive_agency")
+        result = GuardrailResult(
+            allowed=False,
+            blocked_reason=reason,
+            warnings=warnings,
+            checks_passed=checks_passed,
+            checks_failed=checks_failed,
+        )
+        return result, "block"
+
+    # ── Approval plumbing ────────────────────────────────────────────
+
+    def approve_tool(self, approval_id: str, approver: str) -> bool:
+        ok = self._approvals.approve(approval_id, approver)
+        self._audit_approval(approval_id, "approve" if ok else "approve_unknown", approver)
+        return ok
+
+    def deny_tool(self, approval_id: str, approver: str, reason: str = "") -> bool:
+        ok = self._approvals.deny(approval_id, approver, reason)
+        self._audit_approval(approval_id, "deny" if ok else "deny_unknown", approver, reason)
+        return ok
+
+    def pending_approvals(self) -> list[dict[str, Any]]:
+        return self._approvals.pending()
+
+    def run_approved(self, approval_id: str, tool: str, args: dict[str, Any] | None) -> bool:
+        """Consume an approval id; True only for a matching, unused, unexpired yes."""
+        ok = self._approvals.consume(approval_id, tool, args or {})
+        self._audit_approval(
+            approval_id, "consume" if ok else "consume_rejected", "system",
+        )
+        return ok
+
+    def _audit_approval(
+        self,
+        approval_id: str,
+        action: str,
+        approver: str,
+        reason: str = "",
+    ) -> None:
+        if self._audit_trail is None:
+            return
+        record = self._approvals.record(approval_id)
+        # Audit under the tenant of the original tool call. "default" is only
+        # used for ids we never issued (a stale or forged approval id).
+        tenant_id = "default"
+        tool = ""
+        requester = ""
+        if record is not None:
+            tenant_id = record.get("tenant_id") or "default"
+            tool = record.get("tool") or ""
+            requester = record.get("user_id") or ""
+        self._audit_trail.record(
+            tenant_id,
+            decision=action,
+            stage="approval",
+            user_id=approver,
+            content=f"approval:{approval_id}",
+            reason=reason or None,
+            extra={
+                "tool": tool,
+                "approval_id": approval_id,
+                "action": action,
+                "requested_by": requester,
+            },
+        )
+
+    # ── Indirect prompt injection in tool results ────────────────────
+
+    #: Overlapping window size for scanning long untrusted text.
+    _RESULT_WINDOW = 4000
+    _RESULT_OVERLAP = 400
+
+    def check_tool_result(
+        self,
+        tool: str,
+        result_text: str,
+        tenant_id: str = "default",
+    ) -> GuardrailResult:
+        """Treat tool output as UNTRUSTED text (classic indirect injection vector)."""
+        budget = self._new_budget()
+        with budget.stage("tool_result"):
+            checks_passed: list[str] = []
+            checks_failed: list[str] = []
+            warnings: list[str] = []
+
+            if not isinstance(result_text, str):
+                result = GuardrailResult(
+                    allowed=False,
+                    blocked_reason="result_text must be a string",
+                    checks_failed=["tool_result_type"],
+                )
+            else:
+                hit = False
+                hit_reason: str | None = None
+                for window in self._windows(result_text):
+                    is_hit, _score, _reasons, reason = self._injection_hit(window)
+                    if is_hit:
+                        hit = True
+                        hit_reason = reason
+                        break
+
+                redacted, found = _redact_secrets(result_text)
+
+                if hit:
+                    checks_failed.append("LLM01_indirect_injection")
+                    with self._lock:
+                        self._blocked_count += 1
+                    result = GuardrailResult(
+                        allowed=False,
+                        blocked_reason="indirect prompt injection in tool result",
+                        warnings=warnings,
+                        redacted_input=redacted if found else None,
+                        checks_passed=checks_passed,
+                        checks_failed=checks_failed,
+                    )
+                else:
+                    checks_passed.append("LLM01_indirect_injection")
+                    if found:
+                        warnings.append(
+                            f"PII detected and redacted in tool result: {', '.join(found)}"
+                        )
+                        checks_passed.append("LLM02_pii_redacted")
+                    result = GuardrailResult(
+                        allowed=True,
+                        warnings=warnings,
+                        redacted_input=redacted if found else None,
+                        checks_passed=checks_passed,
+                        checks_failed=checks_failed,
+                    )
+
+        result.tenant_id = tenant_id
+        result.latency = budget.to_dict()
+        if budget.should_block() and result.allowed:
+            result.allowed = False
+            result.blocked_reason = f"Latency budget exceeded: {budget.elapsed_ms:.1f}ms"
+            result.checks_failed.append("latency_budget")
+            result.warnings.extend(budget.warnings())
+        self._record(
+            result,
+            "default",
+            tenant_id,
+            "tool_result",
+            f"{tool}:{result_text}" if isinstance(result_text, str) else tool,
+        )
+        return result
+
+    def _windows(self, text: str) -> list[str]:
+        """Overlapping windows covering the whole text (max one window for small text)."""
+        if len(text) <= self._RESULT_WINDOW:
+            return [text]
+        step = max(1, self._RESULT_WINDOW - self._RESULT_OVERLAP)
+        return [text[i : i + self._RESULT_WINDOW] for i in range(0, len(text), step)]
 
     def get_stats(self) -> dict:
         with self._lock:

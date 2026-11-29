@@ -12,6 +12,14 @@ from .guardrails import (
     _luhn_ok,
     normalize_for_detection,
 )
+from .agent_policy import (
+    ActionDecision,
+    ApprovalGate,
+    ArgRule,
+    Level,
+    ToolPolicy,
+    ToolRule,
+)
 from .classifier import InjectionClassifier, calibrate_threshold, featurize
 from .telemetry import (
     AUDIT_ENABLED,
@@ -25,7 +33,7 @@ from .telemetry import (
     safe_tenant_id,
 )
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 __all__ = [
     "GuardrailResult",
     "HeuristicInjectionScorer",
@@ -50,4 +58,10 @@ __all__ = [
     "TenantAuditTrail",
     "get_audit_trail",
     "safe_tenant_id",
+    "Level",
+    "ToolRule",
+    "ArgRule",
+    "ToolPolicy",
+    "ActionDecision",
+    "ApprovalGate",
 ]

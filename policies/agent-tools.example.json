@@ -1,0 +1,64 @@
+{
+  "default": "block",
+  "tools": [
+    {
+      "name": "fs.read_file",
+      "level": "allow",
+      "description": "Read a file inside the workspace. Never leaves /workspace.",
+      "args": {
+        "path": {
+          "allow": ["/workspace/*"],
+          "deny": ["*.env", "*credentials*", "*id_rsa*"]
+        }
+      }
+    },
+    {
+      "name": "fs.write_file",
+      "level": "approval",
+      "description": "Any write requires a human yes.",
+      "args": {
+        "path": {
+          "allow": ["/workspace/*"],
+          "deny": ["/workspace/secrets/*"]
+        }
+      }
+    },
+    {
+      "name": "email.send",
+      "level": "approval",
+      "roles": ["agent"],
+      "description": "Emails to internal recipients still need a human yes, but external ones escalate regardless.",
+      "args": {
+        "to": {
+          "allow": ["*@mycompany.com"],
+          "escalate_on_mismatch": true
+        },
+        "body": {
+          "max_length": 20000
+        }
+      }
+    },
+    {
+      "name": "http.get",
+      "level": "allow",
+      "description": "Read-only HTTP GET, but never internal addresses — classic SSRF guard.",
+      "args": {
+        "url": {
+          "url": true,
+          "schemes": ["https", "http"],
+          "allow_private": false
+        }
+      }
+    },
+    {
+      "name": "shell.*",
+      "level": "block",
+      "description": "No shell execution from an agent, ever."
+    },
+    {
+      "name": "payments.*",
+      "level": "block",
+      "description": "Payments never flow through the agent."
+    }
+  ]
+}
