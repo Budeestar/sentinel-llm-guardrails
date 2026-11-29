@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.5.0] — 2026-11-27
+
+### Added
+- **Agent action policy** (`sentinel_llm_guardrails.agent_policy`): default-deny tool permissions with an explicit `ALLOW` / `APPROVAL` / `BLOCK` level per tool call. Exact names beat globs; among globs the longest pattern wins; unmatched tools fall back to `default_level` (`"block"` by default).
+- `ToolRule` (name/glob, level, role allowlist, `max_calls_per_session`, `arg_rules`), `ArgRule` (`allow_patterns` / `deny_patterns` fnmatch globs, `max_length`, `required`, `escalate_on_mismatch`) and `ActionDecision`.
+- `ToolPolicy.from_dict` / `ToolPolicy.from_json` with strict validation (unknown keys and bad levels raise `ValueError`).
+- `ApprovalGate`: in-memory, thread-safe human approval store. Approvals are bound to the exact `(tool, args_sha256)` pair, expire after a TTL (default 900s) and are consumed exactly once.
+- `LLMGuardrails(tool_policy=..., approval_ttl_seconds=900)` plus new methods `approve_tool`, `deny_tool`, `pending_approvals`, `run_approved`.
+- `LLMGuardrails.check_tool_result(...)`: treats tool output (web pages, files, emails) as UNTRUSTED, scans for indirect prompt injection in overlapping windows and redacts secrets in the returned text.
+- `GuardrailResult.approval_id` — set when a tool call is held for human approval.
+- `policies/agent-tools.example.json` — worked example policy (fs read allow under `/workspace`, fs write approval, email approval with outside-domain escalation, http GET allow with internal-IP deny, shell/payments block).
+- New exports: `Level, ToolRule, ArgRule, ToolPolicy, ActionDecision, ApprovalGate`.
+
+### Changed
+- `LLMGuardrailsService.check_tool(...)` replaces the old always-allow stub. **With no `tool_policy` the historical permissive behaviour is preserved** — the call is still allowed and `LLM03_tool_authorised` is still reported, but a warning is now emitted: `"no tool policy configured: all tools allowed"`.
+- Tool and approval decisions are audited (`stage` `"tool"` / `"approval"` / `"tool_result"`), with only a digest of `tool + canonical args JSON` written — never raw argument values.
+- The private secret-redaction loop is now factored into `_redact_secrets`, reused by input, output and tool checks (no duplicated regexes).
+- `_record` accepts an explicit `decision` string so policy outcomes (`allow` / `approval` / `block`) reach the audit chain verbatim.
+- `__version__` bumped to `"0.5.0"` in `__init__.py`, `guardrails.py` and `pyproject.toml`.
+
+### Known limitations
+- Argument rules are **pattern-based only** (`fnmatch` globs + `posixpath.normpath` + NUL/traversal checks). They are not a semantic policy engine: a novel path that still matches an over-broad pattern will pass, and value-level intent (e.g. "send to a customer list") is not evaluated.
+- `ApprovalGate` is **in-memory, single process**. Approvals are not shared across workers, are lost on restart, and do not survive a horizontal scale-out. For multi-process deployments put an external store behind `ApprovalGate` or run approvals through a shared service.
+- `check_tool_result` inherits the classifier's weak long-text recall described in 0.4.0: an indirect injection hidden inside a long document is silently accepted if no single 4000-char window contains the trigger text at a detectable density. The default benign web page test passes as expected, but do not treat the "allowed" verdict on a long tool result as a guarantee.
+- Injection and secret scanning of arguments is textual only; a base64- or otherwise obfuscated payload that does not trip the pattern layer will pass through to the model.
+- `ArgRule(url=True)` **does not resolve DNS**. It validates the scheme and the *literal* host only: hostnames are never looked up, so DNS rebinding and hostnames that resolve to an internal address (e.g. an internal-only A record) are out of scope. Resolve-and-pin at the HTTP client (or at the sink that performs the fetch) for that. Because hostnames are not resolved, `url=True` blocks literal internal addresses and `*.localhost` / `*.local` / `*.internal` names but cannot know that `https://internal.corp.example/` is internal.
+=======
+- `ArgRule(url=True)` **does not resolve DNS**. It validates the scheme and the *literal* host only: hostnames are never looked up, so DNS rebinding and hostnames that resolve to an internal address (e.g. an internal-only A record) are out of scope. Resolve-and-pin at the HTTP client (or at the sink that performs the fetch) for that. Because hostnames are not resolved, `url=True` blocks literal internal addresses and `*.localhost` / `*.local` / `*.internal` names but cannot know that `https://internal.corp.example/` is internal.
+
 ## [0.4.0] — 2026-11-10
 
 ### Added
